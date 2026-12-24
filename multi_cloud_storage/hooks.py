@@ -136,7 +136,11 @@ after_install = "multi_cloud_storage.install.after_install"
 
 doc_events = {
 	"File": {
-		"after_insert": "multi_cloud_storage.controller.file_upload_to_cloud",
+		"after_insert": [
+			# A copy of a stored file records its key; a new file is uploaded.
+			"multi_cloud_storage.controller.adopt_object_key",
+			"multi_cloud_storage.controller.file_upload_to_cloud",
+		],
 		"on_trash": "multi_cloud_storage.controller.delete_from_cloud",
 	}
 }

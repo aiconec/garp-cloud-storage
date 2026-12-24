@@ -7,3 +7,4 @@
 multi_cloud_storage.patches.add_file_object_key_field
 multi_cloud_storage.patches.secure_file_object_key_field
 multi_cloud_storage.patches.audit_crafted_object_keys
+multi_cloud_storage.patches.adopt_object_keys_of_copied_files
