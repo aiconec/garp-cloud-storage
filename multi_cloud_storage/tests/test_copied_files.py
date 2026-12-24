@@ -9,7 +9,7 @@ keep serving it.
 """
 
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -19,6 +19,7 @@ from multi_cloud_storage.controller import OBJECT_KEY_FIELD
 
 PUBLIC_BASE = "https://bucket.test/public"
 MEMBER = "mcs-member@example.com"
+READER = "mcs-reader@example.com"
 OUTSIDER = "mcs-outsider@example.com"
 
 
@@ -52,7 +53,7 @@ class TestCopiedFiles(IntegrationTestCase):
 	def setUpClass(cls):
 		super().setUpClass()
 		# Plain users, with no role that reaches File.mcs_object_key (permlevel 1).
-		for email in (MEMBER, OUTSIDER):
+		for email in (MEMBER, READER, OUTSIDER):
 			if not frappe.db.exists("User", email):
 				frappe.get_doc(
 					{
@@ -85,11 +86,13 @@ class TestCopiedFiles(IntegrationTestCase):
 
 	# -- helpers -----------------------------------------------------------
 
-	def _todo(self):
-		return frappe.get_doc({"doctype": "ToDo", "description": "attachment holder"}).insert()
+	def _todo(self, allocated_to=None):
+		return frappe.get_doc(
+			{"doctype": "ToDo", "description": "attachment holder", "allocated_to": allocated_to}
+		).insert()
 
-	def _upload(self, is_private=1):
-		todo = self._todo()
+	def _upload(self, is_private=1, todo=None):
+		todo = todo or self._todo()
 		original = frappe.get_doc(
 			{
 				"doctype": "File",
@@ -192,6 +195,20 @@ class TestCopiedFiles(IntegrationTestCase):
 		self.assertEqual(copy.get(OBJECT_KEY_FIELD), key)
 		self.assertEqual(self.backend.deleted, [])
 
+	def test_copy_of_public_file_with_a_quoted_url_records_the_same_object_key(self):
+		# Google Cloud Storage quotes the object name in blob.public_url, and
+		# File.before_insert unquotes the copy's file_url.
+		self.backend.key_generator = lambda file_name, parent_doctype, parent_name: (
+			f"tests/{parent_doctype} files/{frappe.generate_hash(length=12)}_{file_name}"
+		)
+		self.backend.get_public_url = lambda key: f"{PUBLIC_BASE}/{quote(key, safe='/~')}"
+		original, key = self._upload(is_private=0)
+		self.assertIn("%20", original.file_url)
+
+		copy = self._copy(original)
+
+		self.assertEqual(copy.get(OBJECT_KEY_FIELD), key)
+
 	# -- what a row may not take over -------------------------------------------
 
 	def test_user_who_cannot_read_the_file_gets_no_key(self):
@@ -258,6 +275,29 @@ class TestCopiedFiles(IntegrationTestCase):
 		local.save()
 
 		self.assertEqual(frappe.db.get_value("File", local.name, "is_private"), 0)
+
+	def test_many_copies_by_one_reader_do_not_lock_out_the_owner(self):
+		original, key = self._upload(todo=self._todo(allocated_to=READER))
+
+		frappe.set_user(READER)
+		for _ in range(controller.MAX_ROWS_PER_KEY + 1):
+			frappe.get_doc(
+				{"doctype": "File", "file_url": original.file_url, "is_private": 1, "file_name": "x.txt"}
+			).insert()
+		frappe.set_user(MEMBER)
+
+		self.assertEqual(self._download(original.file_url), f"https://bucket.test/signed/{key}")
+
+	def test_guest_gets_no_key(self):
+		original, _key = self._upload(is_private=0)
+
+		frappe.set_user("Guest")
+		row = frappe.get_doc(
+			{"doctype": "File", "file_url": original.file_url, "is_private": 0, "file_name": "x.txt"}
+		).insert(ignore_permissions=True)
+		frappe.set_user(MEMBER)
+
+		self.assertFalse(self._key_of_row(row.name))
 
 	# -- rows copied before the fix -----------------------------------------------
 

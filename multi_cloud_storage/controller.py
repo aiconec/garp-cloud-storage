@@ -354,6 +354,10 @@ def _adopt_object_key(doc, user):
 	"""Record on `doc` the key of the object it names, if `user` may have it. Returns the key or None."""
 	if not _has_key_field() or (doc.get(OBJECT_KEY_FIELD) or "").strip():
 		return None
+	# A visitor's row would keep an object in the bucket after its owner
+	# deleted it, with nobody to delete the row.
+	if user == "Guest":
+		return None
 	key = _adoptable_key(doc, user)
 	if not key:
 		return None
@@ -395,7 +399,10 @@ def _adoptable_key(doc, user):
 		return None
 	else:
 		# A public object: its URL is the provider's, with the key in the path.
-		lookups = [{"file_url": file_url, OBJECT_KEY_FIELD: ["is", "set"]}]
+		# Google Cloud Storage stores it quoted (blob.public_url), and
+		# File.before_insert unquoted the copy's.
+		urls = list(dict.fromkeys([file_url, quote(file_url, safe=":/~")]))
+		lookups = [{"file_url": ["in", urls], OBJECT_KEY_FIELD: ["is", "set"]}]
 
 	from frappe.core.doctype.file.file import has_permission as file_has_permission
 
@@ -410,6 +417,31 @@ def _adoptable_key(doc, user):
 			if file_has_permission(source, "read", user=user):
 				return source.get(OBJECT_KEY_FIELD)
 	return None
+
+
+def _rows_naming_key(filters):
+	"""
+	Names of the File rows matching `filters` that the read check should
+	look at: first those the current user can list (File's permission query:
+	their own rows and rows attached to documents they may read), then the
+	oldest of the others.
+
+	Copies share their original's key (adopt_object_key), so one reader could
+	make MAX_ROWS_PER_KEY rows of their own for a file. Taken in no order,
+	those could fill the cap and lock every other reader out of the file.
+	"""
+	try:
+		listed = frappe.get_list(
+			"File", filters=filters, pluck="name", order_by="creation asc", limit=MAX_ROWS_PER_KEY
+		)
+	except frappe.PermissionError:
+		listed = []
+	others = dict(filters)
+	if listed:
+		others["name"] = ["not in", listed]
+	return listed + frappe.get_all(
+		"File", filters=others, pluck="name", order_by="creation asc", limit=MAX_ROWS_PER_KEY
+	)
 
 
 def _readable_file_for_key(raw_key, parsed_key):
@@ -442,12 +474,7 @@ def _readable_file_for_key(raw_key, parsed_key):
 		truncated = parsed_key[: frappe.db.VARCHAR_LEN]
 		if truncated != parsed_key:
 			candidates.append(truncated)
-		names = frappe.get_all(
-			"File",
-			filters={OBJECT_KEY_FIELD: ["in", candidates]},
-			pluck="name",
-			limit=MAX_ROWS_PER_KEY,
-		)
+		names = _rows_naming_key({OBJECT_KEY_FIELD: ["in", candidates]})
 	elif not _has_key_field() and raw_key:
 		# Only for a site that has not run the patch yet, where the key still
 		# lives in content_hash and there is no other place to look.
