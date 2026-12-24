@@ -141,6 +141,7 @@ doc_events = {
 			"multi_cloud_storage.controller.adopt_object_key",
 			"multi_cloud_storage.controller.file_upload_to_cloud",
 		],
+		"validate": "multi_cloud_storage.controller.keep_stored_file_privacy",
 		"on_trash": "multi_cloud_storage.controller.delete_from_cloud",
 	}
 }

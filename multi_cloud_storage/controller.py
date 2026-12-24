@@ -246,6 +246,30 @@ def _key_of(doc):
 	return _parse_content_hash(doc.content_hash)
 
 
+def keep_stored_file_privacy(doc, method=None):
+	"""
+	File `validate`: a row whose object is in the bucket cannot switch
+	between private and public.
+
+	For a remote file Frappe's handle_is_private_changed moves nothing, so
+	the switch only relabels the row. A private object's row marked public is
+	readable by every user (file.has_permission), and generate_file serves
+	the object to anyone who can read a row holding its key. Since copies
+	share their original's key (adopt_object_key), whoever could read one
+	copy could have opened the object to the whole site.
+	"""
+	if doc.is_new() or not doc.has_value_changed("is_private"):
+		return
+	if not _has_key_field() or not (frappe.db.get_value("File", doc.name, OBJECT_KEY_FIELD) or "").strip():
+		return
+	frappe.throw(
+		frappe._(
+			"This file is stored in the cloud and cannot be made private or public. Upload it again instead."
+		),
+		frappe.PermissionError,
+	)
+
+
 def delete_from_cloud(doc, method=None):
 	backend = get_backend()
 	if not backend:
@@ -361,30 +385,30 @@ def _adoptable_key(doc, user):
 
 	url_key = key_in_url(file_url)
 	if url_key:
-		# The full key and the legacy one cut to content_hash's width (see
-		# _readable_file_for_key).
-		candidates = list({url_key, url_key[: frappe.db.VARCHAR_LEN]})
-		filters = {OBJECT_KEY_FIELD: ["in", candidates]}
+		# The full key first; then the legacy one cut to content_hash's width
+		# (see _readable_file_for_key), which another object may share.
+		lookups = [{OBJECT_KEY_FIELD: url_key}]
+		truncated = url_key[: frappe.db.VARCHAR_LEN]
+		if truncated != url_key:
+			lookups.append({OBJECT_KEY_FIELD: truncated})
 	elif file_url.startswith(GENERATE_FILE_PATH):
 		return None
 	else:
 		# A public object: its URL is the provider's, with the key in the path.
-		filters = {"file_url": file_url, OBJECT_KEY_FIELD: ["is", "set"]}
-	filters["name"] = ["!=", doc.name]
-	filters["is_private"] = 1 if doc.is_private else 0
-
-	names = frappe.get_all(
-		"File", filters=filters, pluck="name", order_by="creation asc", limit=MAX_ROWS_PER_KEY
-	)
-	if not names:
-		return None
+		lookups = [{"file_url": file_url, OBJECT_KEY_FIELD: ["is", "set"]}]
 
 	from frappe.core.doctype.file.file import has_permission as file_has_permission
 
-	for name in names:
-		source = frappe.get_doc("File", name)
-		if file_has_permission(source, "read", user=user):
-			return source.get(OBJECT_KEY_FIELD)
+	for filters in lookups:
+		filters["name"] = ["!=", doc.name]
+		filters["is_private"] = 1 if doc.is_private else 0
+		names = frappe.get_all(
+			"File", filters=filters, pluck="name", order_by="creation asc", limit=MAX_ROWS_PER_KEY
+		)
+		for name in names:
+			source = frappe.get_doc("File", name)
+			if file_has_permission(source, "read", user=user):
+				return source.get(OBJECT_KEY_FIELD)
 	return None
 
 

@@ -229,6 +229,36 @@ class TestCopiedFiles(IntegrationTestCase):
 
 		self.assertFalse(self._key_of_row(row.name))
 
+	def test_copy_holder_cannot_make_the_stored_file_public(self):
+		original, _key = self._upload()
+		copy = self._copy(original)
+
+		copy.is_private = 0
+		with self.assertRaises(frappe.PermissionError):
+			copy.save()
+
+		self.assertEqual(frappe.db.get_value("File", copy.name, "is_private"), 1)
+
+	def test_a_local_file_can_still_change_privacy(self):
+		todo = self._todo()
+		with patch.object(controller, "get_backend", lambda config=None: None):
+			local = frappe.get_doc(
+				{
+					"doctype": "File",
+					"file_name": f"local-{frappe.generate_hash(length=6)}.txt",
+					"attached_to_doctype": "ToDo",
+					"attached_to_name": todo.name,
+					"is_private": 1,
+					"content": frappe.generate_hash(length=32),
+				}
+			).insert()
+		self.assertFalse(self._key_of_row(local.name), "cloud storage was off: the file stays local")
+
+		local.is_private = 0
+		local.save()
+
+		self.assertEqual(frappe.db.get_value("File", local.name, "is_private"), 0)
+
 	# -- rows copied before the fix -----------------------------------------------
 
 	def test_patch_gives_an_existing_copy_its_key(self):
