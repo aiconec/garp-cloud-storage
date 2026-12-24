@@ -1,13 +1,10 @@
 # Copyright (c) 2026, Bhushan Barbuddhe and contributors
 # For license information, please see license.txt
 
-from urllib.parse import parse_qs, unquote, urlsplit
-
 import frappe
 
-from multi_cloud_storage.controller import OBJECT_KEY_FIELD, _parse_content_hash
+from multi_cloud_storage.controller import GENERATE_FILE_PATH, OBJECT_KEY_FIELD, key_in_url
 
-GENERATE_FILE_PATH = "/api/method/multi_cloud_storage.controller.generate_file"
 LOG_TITLE = "MultiCloud Storage: suspicious object keys"
 MAX_LISTED = 500
 
@@ -27,6 +24,8 @@ def execute():
 	  * a key shared by rows with different owners, or attached to different
 	    documents (a genuine upload gets its own random suffix per attachment;
 	    Frappe's dedup reuses the URL, not the key field);
+	    copies made since controller.adopt_object_key share their original's
+	    key on purpose, but this ran before that existed (patches.txt order);
 	  * a row whose file_url is this app's generate_file URL but whose
 	    embedded key is not the row's own key (full or 140-char legacy
 	    truncation).
@@ -91,7 +90,7 @@ def execute():
 		start += len(batch)
 		for r in batch:
 			stored = (r.get(OBJECT_KEY_FIELD) or "").strip()
-			url_key = _key_in_url(r.file_url)
+			url_key = key_in_url(r.file_url)
 			if url_key is None:
 				continue
 			# Legacy rows hold the key truncated to content_hash's old width
@@ -121,16 +120,3 @@ def execute():
 		"url_key_mismatch": findings["url_key_mismatch"][:MAX_LISTED],
 	}
 	frappe.log_error(title=LOG_TITLE, message=frappe.as_json(summary))
-
-
-def _key_in_url(file_url):
-	"""The object key a generate_file URL asks for, or None if it has none."""
-	try:
-		query = parse_qs(urlsplit(file_url or "").query)
-	except ValueError:
-		return None
-	raw = (query.get("key") or [""])[0]
-	if not raw:
-		return None
-	key, _bucket = _parse_content_hash(unquote(raw))
-	return key or None

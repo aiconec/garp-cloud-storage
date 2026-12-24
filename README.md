@@ -75,7 +75,8 @@ You can use the same bucket for both by setting the same name for Private and Pu
 - **Upload**: On File `after_insert`, if cloud storage is enabled and the file is on disk, it is uploaded to the **private** or **public** bucket according to `is_private`. The File row is updated with the cloud `file_url` and `content_hash` (stored as `private:key` or `public:key`). The local file is removed.
 - **Private files**: Stored in the private bucket; `file_url` is `/api/method/multi_cloud_storage.controller.generate_file?key=...`, which redirects to a signed URL.
 - **Public files**: Stored in the public bucket with public read; `file_url` is the bucket's public URL.
-- **Delete**: On File `on_trash`, if "Delete file from cloud" is enabled, the object is deleted from the correct bucket.
+- **Delete**: On File `on_trash`, if "Delete file from cloud" is enabled, the object is deleted from the correct bucket once no other File row names it.
+- **Copies**: A File row that names an object already stored (an amended document's attachment, a file attached again) records the same object key on insert, so deleting the original keeps the object for the copy. The key is taken only when the user may read a row that holds it, and only by a row with the same private/public setting.
 - **Migrate**: Same logic; each file is uploaded to the private or public bucket by its `is_private` flag.
 
 Object keys use a path like `{folder_prefix}/{YYYY}/{MM}/{DD}/{doctype}/{random}_{filename}`.

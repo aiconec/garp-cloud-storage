@@ -3,7 +3,7 @@
 
 import os
 import re
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import frappe
 
@@ -22,6 +22,9 @@ OBJECT_KEY_FIELD = "mcs_object_key"
 
 CONTENT_HASH_PRIVATE = "private:"
 CONTENT_HASH_PUBLIC = "public:"
+
+# The file_url of a private object: generate_file signs a URL for the key in it.
+GENERATE_FILE_PATH = "/api/method/multi_cloud_storage.controller.generate_file"
 
 
 def get_config():
@@ -166,8 +169,7 @@ def _delete_local_after_commit(file_path):
 def _cloud_url_for(key, file_name, is_private, backend):
 	if is_private:
 		return (
-			"/api/method/multi_cloud_storage.controller.generate_file"
-			f"?key={quote(CONTENT_HASH_PRIVATE + key)}&file_name={quote(file_name or '')}"
+			f"{GENERATE_FILE_PATH}?key={quote(CONTENT_HASH_PRIVATE + key)}&file_name={quote(file_name or '')}"
 		)
 	return backend.get_public_url(key)
 
@@ -244,6 +246,30 @@ def _key_of(doc):
 	return _parse_content_hash(doc.content_hash)
 
 
+def keep_stored_file_privacy(doc, method=None):
+	"""
+	File `validate`: a row whose object is in the bucket cannot switch
+	between private and public.
+
+	For a remote file Frappe's handle_is_private_changed moves nothing, so
+	the switch only relabels the row. A private object's row marked public is
+	readable by every user (file.has_permission), and generate_file serves
+	the object to anyone who can read a row holding its key. Since copies
+	share their original's key (adopt_object_key), whoever could read one
+	copy could have opened the object to the whole site.
+	"""
+	if doc.is_new() or not doc.has_value_changed("is_private"):
+		return
+	if not _has_key_field() or not (frappe.db.get_value("File", doc.name, OBJECT_KEY_FIELD) or "").strip():
+		return
+	frappe.throw(
+		frappe._(
+			"This file is stored in the cloud and cannot be made private or public. Upload it again instead."
+		),
+		frappe.PermissionError,
+	)
+
+
 def delete_from_cloud(doc, method=None):
 	backend = get_backend()
 	if not backend:
@@ -288,6 +314,136 @@ def delete_from_cloud(doc, method=None):
 MAX_ROWS_PER_KEY = 20
 
 
+def key_in_url(file_url):
+	"""The object key a generate_file URL asks for, or None if it has none."""
+	if not isinstance(file_url, str) or not file_url.startswith(GENERATE_FILE_PATH):
+		return None
+	try:
+		query = parse_qs(urlsplit(file_url).query)
+	except ValueError:
+		return None
+	raw = (query.get("key") or [""])[0]
+	if not raw:
+		return None
+	key, _bucket = _parse_content_hash(unquote(raw))
+	return key or None
+
+
+def adopt_object_key(doc, method=None):
+	"""
+	File `after_insert`: a row that names an object already stored records
+	that object's key, so the object stays until the last row naming it goes.
+
+	A copied row has the original's file_url and no key:
+	Document.copy_attachments_from_amended_from builds it from the URL alone,
+	and File.create_attachment_copy copies the key, but for anyone except
+	Administrator the insert drops it (permlevel 1). delete_from_cloud then
+	saw no other row with the key, deleted the object with the original, and
+	left every copy pointing at nothing. The copy could not be downloaded
+	either, once the original was gone: generate_file finds a file by its key.
+
+	The key is the one an existing row holds, never one read from the URL
+	alone, and it is taken only when the user may read that row
+	(_adoptable_key). It is written with db.set_value, the only way this
+	field is written (see install.create_file_object_key_field).
+	"""
+	_adopt_object_key(doc, frappe.session.user)
+
+
+def _adopt_object_key(doc, user):
+	"""Record on `doc` the key of the object it names, if `user` may have it. Returns the key or None."""
+	if not _has_key_field() or (doc.get(OBJECT_KEY_FIELD) or "").strip():
+		return None
+	# A visitor's row would keep an object in the bucket after its owner
+	# deleted it, with nobody to delete the row.
+	if user == "Guest":
+		return None
+	key = _adoptable_key(doc, user)
+	if not key:
+		return None
+	frappe.db.set_value("File", doc.name, OBJECT_KEY_FIELD, key, update_modified=False)
+	doc.set(OBJECT_KEY_FIELD, key)
+	return key
+
+
+def _adoptable_key(doc, user):
+	"""
+	The key of a File row that names the same object as `doc` and that
+	`user` may read, or None.
+
+	The read check is the one Frappe makes when a new row names an existing
+	private file (File.validate_private_file_access). Frappe's own check
+	misses these rows: File.before_insert unquotes file_url, so a copy of a
+	generate_file URL never equals the stored one. Without the check here,
+	anyone who learned a file's URL could make a row of their own for it and
+	download it through generate_file, which accepts any readable row that
+	holds the key.
+
+	Only a row with the same is_private value qualifies. A row with
+	is_private unset is readable by every user (file.has_permission), so a
+	private object's key on it would open the object to all of them.
+	"""
+	file_url = (doc.file_url or "").strip()
+	if not file_url or _is_local_file_url(file_url):
+		return None
+
+	url_key = key_in_url(file_url)
+	if url_key:
+		# The full key first; then the legacy one cut to content_hash's width
+		# (see _readable_file_for_key), which another object may share.
+		lookups = [{OBJECT_KEY_FIELD: url_key}]
+		truncated = url_key[: frappe.db.VARCHAR_LEN]
+		if truncated != url_key:
+			lookups.append({OBJECT_KEY_FIELD: truncated})
+	elif file_url.startswith(GENERATE_FILE_PATH):
+		return None
+	else:
+		# A public object: its URL is the provider's, with the key in the path.
+		# Google Cloud Storage stores it quoted (blob.public_url), and
+		# File.before_insert unquoted the copy's.
+		urls = list(dict.fromkeys([file_url, quote(file_url, safe=":/~")]))
+		lookups = [{"file_url": ["in", urls], OBJECT_KEY_FIELD: ["is", "set"]}]
+
+	from frappe.core.doctype.file.file import has_permission as file_has_permission
+
+	for filters in lookups:
+		filters["name"] = ["!=", doc.name]
+		filters["is_private"] = 1 if doc.is_private else 0
+		names = frappe.get_all(
+			"File", filters=filters, pluck="name", order_by="creation asc", limit=MAX_ROWS_PER_KEY
+		)
+		for name in names:
+			source = frappe.get_doc("File", name)
+			if file_has_permission(source, "read", user=user):
+				return source.get(OBJECT_KEY_FIELD)
+	return None
+
+
+def _rows_naming_key(filters):
+	"""
+	Names of the File rows matching `filters` that the read check should
+	look at: first those the current user can list (File's permission query:
+	their own rows and rows attached to documents they may read), then the
+	oldest of the others.
+
+	Copies share their original's key (adopt_object_key), so one reader could
+	make MAX_ROWS_PER_KEY rows of their own for a file. Taken in no order,
+	those could fill the cap and lock every other reader out of the file.
+	"""
+	try:
+		listed = frappe.get_list(
+			"File", filters=filters, pluck="name", order_by="creation asc", limit=MAX_ROWS_PER_KEY
+		)
+	except frappe.PermissionError:
+		listed = []
+	others = dict(filters)
+	if listed:
+		others["name"] = ["not in", listed]
+	return listed + frappe.get_all(
+		"File", filters=others, pluck="name", order_by="creation asc", limit=MAX_ROWS_PER_KEY
+	)
+
+
 def _readable_file_for_key(raw_key, parsed_key):
 	"""
 	Find a File row for this object key that the current user may read.
@@ -318,12 +474,7 @@ def _readable_file_for_key(raw_key, parsed_key):
 		truncated = parsed_key[: frappe.db.VARCHAR_LEN]
 		if truncated != parsed_key:
 			candidates.append(truncated)
-		names = frappe.get_all(
-			"File",
-			filters={OBJECT_KEY_FIELD: ["in", candidates]},
-			pluck="name",
-			limit=MAX_ROWS_PER_KEY,
-		)
+		names = _rows_naming_key({OBJECT_KEY_FIELD: ["in", candidates]})
 	elif not _has_key_field() and raw_key:
 		# Only for a site that has not run the patch yet, where the key still
 		# lives in content_hash and there is no other place to look.
